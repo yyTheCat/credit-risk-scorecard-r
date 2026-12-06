@@ -1,0 +1,164 @@
+---
+title: "Credit Risk Scorecard: Give Me Some Credit"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+End-to-end PD scorecard built in R (`scorecard`, `glm`) on the *Give Me Some Credit* dataset (150k rows, ~6.7% default rate). 
+
+Main test set (30% holdout) results:
+- **AUC:** 0.839 (Train: 0.849) | **KS:** 0.521
+- **Score PSI:** 0.0005
+- **Binomial calibration test:** p = 0.2473 (predicted PD 6.56% vs. actual 6.69%)
+
+---
+
+## 1. Load Data & Train/Test Split
+
+Drop the row index column and split 70/30. With ~7,000 defaults in the training set, I kept the original class balance so predicted probabilities match the true default rate without needing an intercept adjustment later.
+
+```{r load-split}
+library(scorecard)
+library(dplyr)
+
+df <- read.csv("cs-training.csv") %>%
+  select(-1)
+
+df_list <- split_df(df, y = "SeriousDlqin2yrs", ratio = c(0.7, 0.3), seed = 42)
+train <- df_list$train
+test  <- df_list$test
+```
+
+---
+
+## 2. Data Cleaning
+
+Instead of imputing missing values or capping outliers, I converted system placeholder codes and invalid ratios to `NA` so `woebin()` groups them into a separate `missing` bin:
+- `age == 0` -> `NA`
+- `96` and `98` in the three past-due columns -> `NA` (system codes, not actual delinquency counts)
+- `DebtRatio` where `MonthlyIncome` is missing or `0` -> `NA` (when income is missing, `DebtRatio` records raw dollar debt instead of a ratio, creating values up to 300k+)
+
+```{r data-cleaning}
+clean_gmsc <- function(data) {
+  data %>%
+    mutate(
+      age = ifelse(age == 0, NA, age),
+      NumberOfTime30.59DaysPastDueNotWorse = ifelse(NumberOfTime30.59DaysPastDueNotWorse %in% c(96, 98), NA, NumberOfTime30.59DaysPastDueNotWorse),
+      NumberOfTime60.89DaysPastDueNotWorse = ifelse(NumberOfTime60.89DaysPastDueNotWorse %in% c(96, 98), NA, NumberOfTime60.89DaysPastDueNotWorse),
+      NumberOfTimes90DaysLate              = ifelse(NumberOfTimes90DaysLate %in% c(96, 98), NA, NumberOfTimes90DaysLate),
+      DebtRatio = ifelse(is.na(MonthlyIncome) | MonthlyIncome == 0, NA, DebtRatio)
+    )
+}
+
+train_yclean <- clean_gmsc(train)
+test_yclean  <- clean_gmsc(test)
+
+prop.table(table(train_yclean$SeriousDlqin2yrs))
+prop.table(table(test_yclean$SeriousDlqin2yrs))
+```
+
+---
+
+## 3. WoE Binning & IV Selection
+
+Filter out variables with `IV < 0.02` (`NumberOfTime60.89DaysPastDueNotWorse` drops out here). For `NumberRealEstateLoansOrLines`, I set manual cutoffs at `c(1, 2)` so the WoE trend stays monotonic.
+
+```{r woe-binning}
+bins <- woebin(train_yclean, y = "SeriousDlqin2yrs")
+
+iv_table <- data.frame(
+  var = names(bins),
+  iv  = sapply(bins, function(x) unique(x$total_iv))
+) %>%
+  arrange(desc(iv))
+iv_table
+
+keep_var    <- iv_table$var[iv_table$iv >= 0.02]
+train_clean <- train_yclean[, c("SeriousDlqin2yrs", keep_var), with = FALSE]
+test_clean  <- test_yclean[,  c("SeriousDlqin2yrs", keep_var), with = FALSE]
+
+# Manual split points on real estate loans to keep WoE monotonic
+#adj_woe <- woebin_adj(train_clean,y="SeriousDlqin2yrs",bins=bins_clean["RevolvingUtilizationOfUnsecuredLines"])
+breaks_adj <- list(NumberRealEstateLoansOrLines = c(1, 2))
+bins_adj   <- woebin(train_clean, y = "SeriousDlqin2yrs", breaks_list = breaks_adj)
+
+woebin_plot(bins_adj[c("RevolvingUtilizationOfUnsecuredLines", "NumberOfTimes90DaysLate", "DebtRatio", "NumberRealEstateLoansOrLines")])
+```
+
+---
+
+## 4. Logistic Regression & VIF Check
+
+Stepwise selection drops `MonthlyIncome_woe` (`p = 0.76`, likely because its signal overlaps with `DebtRatio_woe` and credit utilization) and keeps 8 variables. All coefficients are positive as expected, and `GVIF` values are all under 1.4.
+
+```{r model-fit}
+train_woe <- woebin_ply(train_clean, bins_adj)
+test_woe  <- woebin_ply(test_clean,  bins_adj)
+
+m1     <- glm(SeriousDlqin2yrs ~ ., family = binomial(), data = train_woe)
+m_step <- step(m1, direction = "both", trace = FALSE)
+
+summary(m_step)
+scorecard::vif(m_step, merge_coef = TRUE)
+```
+
+---
+
+## 5. Scorecard Scaling & Validation (ROC / KS / PSI)
+
+Scale log-odds to points (`points0 = 600`, `odds0 = 1/19`, `pdo = 50`). Test AUC is `0.8386` (down ~1% from train `0.8492`), and score PSI between train and test is `0.0005`.
+
+```{r validation-psi}
+pred_list <- list(
+  train = predict(m_step, newdata = train_woe, type = "response"),
+  test  = predict(m_step, newdata = test_woe,  type = "response")
+)
+y_list <- list(
+  train = train_woe$SeriousDlqin2yrs,
+  test  = test_woe$SeriousDlqin2yrs
+)
+
+performance <- perf_eva(pred = pred_list, label = y_list, show_plot = c("ks", "roc"))
+performance$binomial_metric
+
+# Build scorecard and check score stability (PSI)
+card <- scorecard(bins_adj, m_step, points0 = 600, odds0 = 1/19, pdo = 50)
+score_list <- list(
+  train = scorecard_ply(train_clean, card, only_total_score = TRUE),
+  test  = scorecard_ply(test_clean,  card, only_total_score = TRUE)
+)
+
+psi_res <- perf_psi(score = score_list, label = y_list, show_plot = TRUE)
+psi_res$psi
+
+# Check rank-ordering on final scores (negated since higher score = lower risk)
+performance_score <- perf_eva(
+  pred  = list(train = -score_list$train$score, test = -score_list$test$score),
+  label = y_list,
+  show_plot = c("ks","roc","Gini")
+)
+performance_score$binomial_metric
+```
+
+---
+
+## 6. Calibration Backtest
+
+On the 30% test set, the exact binomial test gives `p = 0.2473` (no significant gap between average predicted PD of 6.56% and actual default rate of 6.69%). Splitting into 5 risk tiers, actual default rates step up cleanly from 0.7% in Tier 1 to 22.2% in Tier 5.
+
+```{r calibration}
+binom.test(x = sum(y_list$test), n = length(y_list$test), p = mean(pred_list$test, na.rm = TRUE))
+
+data.frame(actual = y_list$test, pred = pred_list$test) %>%
+  filter(!is.na(pred)) %>%
+  mutate(tier = ntile(pred, 5)) %>%
+  group_by(tier) %>%
+  summarise(
+    n         = n(),
+    pred_pd   = round(mean(pred), 3),
+    actual_pd = round(mean(actual), 3)
+  )
+```
